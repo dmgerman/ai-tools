@@ -1,0 +1,177 @@
+#+title: Translation engines for whisper-translate: a comparison
+#+date: 2026-12-03
+
+Which engine should translate in which direction, Japanese to English
+and English to Japanese, for live use.  Beads: epic emacs-5bq (reliable
+real-time translation both ways), emacs-5bq.1 (Apple's translation on
+test-1).
+
+* Summary
+
+| Direction         | Use                     | Why                                                                     |
+|-------------------+-------------------------+-------------------------------------------------------------------------|
+| Japanese → English | whisper large-v3        | its trained task; translates from the audio; better than Apple on names and loanwords |
+| English → Japanese | whisper transcription, then Apple | Apple kept the meaning in 7 of 7 entries; whisper's forced Japanese in none |
+
+- whisper only translates *into* English.  The Japanese seen with
+  =-l ja --both= on English speech is a side effect of telling whisper
+  the wrong language, not a translation feature: about half its lines
+  are wrong or missing, some with the meaning reversed, and the errors
+  read as fluent Japanese.
+- large-v3 is clearly better than medium for Japanese to English;
+  medium drops content and invents endings for phrases cut mid-sentence.
+- Apple's Translation runs on device, 0.8 s for a short sentence and
+  up to 4.5 s for a 90-word phrase: sentences must be translated as
+  each one ends, not as whole 20 s phrases.
+
+* The recordings
+
+- *test-1*: =/tmp/test.wav= (580 s) and =/tmp/test.vtt=, recorded live
+  from =aggregate.dmg= with =-l ja --both --vtt -m medium=.  Two videos:
+  a Japanese desk-items review (2 entries) and an English piece on
+  touch in macOS (7 entries).  Everything after 2:22 is background noise.
+- *test-2*: =/tmp/test-2.vtt=, recorded with large-v3, =-l ja --both=:
+  an English video (Emma, mmmEnglish), 21 entries.
+
+* How the comparisons were made
+
+- *Reference.*  whisper's transcription in the language spoken: its
+  English transcription is near perfect; its Japanese transcription has
+  occasional misheard words, noted below.  Meaning was judged sentence
+  by sentence against that reference.
+- *medium vs large-v3.*  The first 145 s of test-1 run through both
+  models with the same settings (=-l ja --both --vtt=), each on a
+  private server: identical audio and identical phrase cuts.
+- *Both directions on test-1.*  All of =/tmp/test.wav= segmented as the
+  script does and sent to large-v3 with the language detected
+  (=language=auto=): the text as spoken, and whisper's English.  Apple's
+  Translation framework then translated the spoken text into the other
+  language, with a small Swift tool (=TranslationSession(installedSource:target:)=,
+  on device, no network; =/tmp/wt-test/apple/translate.swift=).  The
+  Japanese–English language packs must be installed (System Settings →
+  General → Language & Region → Translation Languages); a command-line
+  tool can't download them.
+
+* Japanese → English (test-1, 2 entries)
+
+whisper large-v3 is better than Apple; both keep the gist.
+
+| Japanese                                   | whisper large-v3                           | Apple                                         |
+|--------------------------------------------+--------------------------------------------+-----------------------------------------------|
+| 毛羽だった…特殊な繊維 (fluffy… special fiber)    | "a special fiber that was a little rough" (off) | "*For feather products*, we use…" (wrong)        |
+| このクリーナークロス (this cleaner cloth)        | "this cleaner cloth"                        | "this *Cleaner Cross*" (wrong)                  |
+| デスクでよく使っているアイテム (the speaker's)   | "items that I often use at my desk"          | "items *you* often use at *your* desk" (wrong)  |
+| キングジムのビジュアルタイマー (King Jim, a brand) | "the visual timer of King Jim"              | "visual timer for *King Gym*" (wrong)           |
+| 私ですね (a filler: "as for me")             | dropped, correctly                          | "*I'm the one.*" (invented)                     |
+| 今のところ…に落ち着いています                    | "So far, I have settled on…"                | "for now I've settled on…"                      |
+
+- whisper's own slips: "studying timers" for 勉強タイマー; "the reason
+  is" (というのも) lost.
+- Apple translates text only, so whisper's misheard words pass straight
+  into it: 吸い汚れて (heard; should be 少し汚れて, "a little dirty")
+  became "stained or dirty".  whisper translates from the audio, which
+  helps with names and katakana loanwords.
+
+** medium vs large-v3 on the same two entries
+
+| | medium | large-v3 |
+|-+--------+----------|
+| entry 1 | "If you have a special fiber that you don't have yet, please buy it." (two thirds dropped); in the live session, "special dye… get your hair done… use it on the internet… cleaner cross" | the whole content, correct but for "a little rough" |
+| 落ち着いています | "I'm calm about this visual timer" (literal) | "I have settled on this King Jim visual timer" |
+| 洗濯 (wash) | heard as 選択 (select), a homophone | correct |
+
+* English → Japanese (test-1, 7 entries)
+
+Apple kept the meaning in all 7; whisper's forced Japanese in none.
+
+| English (excerpt)                                                   | Apple                                                    | whisper (forced =-l ja=)                                  |
+|---------------------------------------------------------------------+----------------------------------------------------------+----------------------------------------------------------|
+| Before Mac OS 8, menus wouldn't even stay open when you let go of the mouse | Mac OS 8以前は、マウスを手放してもメニューが開き続けないこともありました | MacOS8の前に、ボタンを押すと、ボタンを押すと、マウスの開閉ができませんでした (×3) |
+| Other areas of macOS like Control Center are way less intuitive with a mouse | Control CenterなどのmacOSの他のエリアは、…マウスでの操作がはるかに直感的ではありません | マックウェストのコントロールセンターの他の場所はマウスの方が少し多いです |
+| …never really went away and wouldn't                                 | 本当に消えていなかったし、消えることはない…                       | それが、本当に終わっていませんでした (×2)                         |
+| Phil Schiller argued in 2016 that touch would mean … wrecking it for the mouse | Phil Schillerが2016年に…マウス用に壊してしまうと主張した         | フィルシューラーが言ったように…マウスのメニューバーを押すことになる |
+
+Apple's slips are words, not meaning:
+- "rows come out taller" → 列が長く ("columns come out longer");
+- "frame of reference" → 参照フレームワーク ("framework");
+- "traffic lights" → 信号機: literal, the nickname of the Mac's window
+  buttons is lost;
+- "wouldn't even stay open" → こともありました, softened to "sometimes";
+- an entry starting mid-sentence ("cursor but then switch to your
+  finger") came out muddled: the phrase cut's fault.
+
+* whisper's forced Japanese on English speech (test-2, large-v3, 21 entries)
+
+- 9 keep the meaning, several stiff or losing details;
+- 8 change it, 2 of them to the opposite;
+- 2 aren't translated: the "Japanese" line is the English;
+- 2 are fragments at a phrase boundary.
+
+| English                                              | whisper's Japanese                         | What went wrong                    |
+|------------------------------------------------------+--------------------------------------------+------------------------------------|
+| Maybe when you need to *end* a conversation.          | 会話を*終わらない*時もあります                   | opposite: "doesn't end"            |
+| that *not everyone's going to agree* with you         | みんなに*合わせてくれる*と思うからね               | opposite: "everyone will go along" |
+| intermediate to advanced English *learners*           | インターネイティブとアドバンスドの英語*学者*         | "scholars"; a made-up word; a clause repeated |
+| when you want to *interrupt someone*                  | 何かを*逆らう*時                               | "oppose"                           |
+| tools up *your sleeve*                               | あなたの手に入ることができる                     | idiom as "you can obtain"          |
+| if you *make it through to the end* of this video     | 最後まで*お話ししてくれる*なら                   | "talk with us to the end"          |
+| conversations are always *two ways*                  | 会話は常に*2つの方法*                          | "two methods"                      |
+| Or quite simply, *you could ask:*                    | もっと簡単に*言うと*                            | "to put it more simply"            |
+| to speak *fluently* … *conversation* tools            | *フルエンス的*に … *コンベンサーシャン*ツール       | garbled katakana                   |
+| or how do you feel about it?                         | or how do you feel about it?               | not translated                     |
+
+On test-1, where phrases ran to 20 s, the forced Japanese also looped
+("マウスを押さえた時に" five times with large-v3) or came back empty but
+for a subtitle credit from whisper's training data: "(字幕視聴者の声)",
+"(字幕はここまでです)".  Wrong-language decoding breaks down more on long
+phrases.
+
+* Failures not due to the engine
+
+- *Phrases cut at the 20 s limit.*  4 of test-1's first 6 phrases ran to
+  the limit: narration has no 0.7 s pauses.  The cut lands mid-sentence
+  or mid-word: entries start or end mid-sentence, a word on the cut
+  appears in both entries ("…with the cursor," / "cursor but then…"),
+  and medium invents endings ("blame nearly two decades *of work*";
+  the speech goes on "of the iPhone…").  Fix: cut at the quietest moment
+  of the last second or two.
+- *No context between phrases.*  Each phrase is translated alone, so a
+  sentence split in two becomes two fragments.  Fix: give whisper the
+  previous phrase's text as its prompt.
+- *Misheard Japanese* carries into the translation: 吸い汚れて for
+  少し汚れて (both models), 選択 for 洗濯 (medium); ambiguous loanwords
+  (ネット: internet or laundry net; クロス: cross or cloth).
+- *The same model, different text.*  medium gave different English for
+  the same entry in the live session and in a replay; whisper's retries
+  with randomness when a result looks garbled are the likely cause (not
+  confirmed).
+- *Noise as subtitles.*  With =language=auto=, whisper turns noise into
+  "*Footsteps*", "*tick tock*", "*message*", "*Tap tap tap…*", and once
+  into "Teksting av Nicolai Winther" (a Norwegian subtitle credit) in
+  the spoken-language text.  The script drops text in parentheses and
+  brackets, but not in asterisks, so these would be shown.
+
+* Speed
+
+| Step                                   | Time                                   |
+|----------------------------------------+----------------------------------------|
+| whisper large-v3, a live update        | 0.55–0.7 s, whatever the phrase length   |
+| whisper medium, a live update          | 0.3–0.4 s                               |
+| whisper large-v3, loading              | 2.6 s                                   |
+| Apple, a short sentence ("Do you agree?") | 0.3–0.5 s                            |
+| Apple, 15 words                        | 0.8–0.9 s                               |
+| Apple, 80–94 words                     | 3–4.5 s                                 |
+| Apple, the first call (loads the model) | 5.6 s                                  |
+
+Apple takes about 0.04 s per word once loaded.
+
+* Proposed pipeline
+
+- Detect the language per phrase (whisper, =language=auto=).
+- Japanese speech: whisper's own translation, as now.
+- English speech: whisper's transcription, then Apple, sentence by
+  sentence as each one ends, to keep the delay near a second.
+- Everything on this Mac; nothing goes over the network.
+- Still to test: Japanese beyond these two entries (other speakers,
+  conversation rather than narration, technical words); the 40 s here
+  are too little to call Japanese to English proven.
