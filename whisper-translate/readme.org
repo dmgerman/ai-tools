@@ -14,8 +14,12 @@ corrected in place, updated about every 0.6 seconds, with a level bar
 that moves with the voice.  When the phrase ends, the final translation
 replaces it.
 
+With =--both=, each phrase also gets a Japanese line: what was said, for
+Japanese speech; for English speech, its translation into Japanese by
+macOS's translation engine, since whisper can't translate into Japanese.
+
 Everything runs locally: nothing is sent anywhere but the whisper.cpp
-server on this machine.
+server and macOS's translation, both on this machine.
 
 * Requirements
 
@@ -26,6 +30,17 @@ server on this machine.
 - =sox=, to record the default microphone and to read audio files.
 - =ffmpeg=, to record a named input device (=-d=).
 - Python 3, standard library only.
+- For =--both= with English speech, a translation engine: whisper can't
+  translate into Japanese (see [[*Why English speech needs a translation engine][Why English speech needs a translation engine]]).
+  The default, macOS's translation, needs
+  - macOS 26 or later;
+  - =swiftc= (Xcode, or its command-line tools: =xcode-select --install=),
+    to build =apple-translate.swift= the first time;
+  - the English and Japanese translation languages, downloaded in System
+    Settings → General → Language & Region → Translation Languages.  A
+    command-line tool can't download them.  Without them, the Japanese
+    line says =[no Japanese: en to ja is not installed …]= and the
+    English still works.
 
 On this machine the server is started by Hammerspoon (=hs_whisper-gt=),
 with =/usr/local/whisper/ggml-model.bin= linked to the large-v3 model.
@@ -34,7 +49,7 @@ with =/usr/local/whisper/ggml-model.bin= linked to the large-v3 model.
 
 #+begin_src bash
 whisper-translate                          # any language, detected per phrase
-whisper-translate -l ja --both             # Japanese, shown above its English
+whisper-translate -l ja --both             # Japanese and English, whichever is spoken
 whisper-translate -d aggregate.dmg         # record another input device
 whisper-translate -o ~/meeting --vtt --save-audio
                                            # ~/meeting.vtt and ~/meeting.wav
@@ -53,7 +68,7 @@ A second Ctrl-C stops at once.
 Interactive (the default, on a terminal):
 - the phrase being said: dimmed, corrected in place as it grows, with a
   level bar;
-- final text: black on a light band, lavender for the language spoken
+- final text: black on a light band, lavender for the Japanese line
   (with =--both=), cream for English.
 
 With =--interactive=no=, or when stdout is not a terminal, each final
@@ -68,8 +83,10 @@ translation is simply written to stdout.
   =--append=.
 - =--vtt= :: the screen and the file are WebVTT subtitles.  Each cue runs
   from the start of its phrase to the end of its speech, timed from the
-  start of the recording.  With =--both=, a cue holds the spoken line
-  above the English.
+  start of the recording.  With =--both=, a cue holds the Japanese line
+  above the English.  The file starts with a =NOTE=: when the recording
+  started, the command, and the settings in effect (model, language,
+  Japanese engine, phrase settings, input).
 - =--save-audio= :: the recording is saved to the same path with =.wav=
   (16 kHz mono, exactly what was translated).  It shares the subtitles'
   time 0, so a player can show the =.vtt= with the =.wav=.  The file is
@@ -83,7 +100,8 @@ run another path with =-o=.
 | Option                 | Default                 | What it does                                            |
 |------------------------+-------------------------+---------------------------------------------------------|
 | =-l=, =--language=     | =auto=                  | the spoken language, such as =ja=                       |
-| =--both=               |                         | also show and save what was said                        |
+| =--both=               |                         | a Japanese line above each English one                  |
+| =--ja-engine=          | =apple=                 | with =--both=, what translates English speech: =apple= or =whisper= |
 | =-d=, =--device=       | the system's microphone | an input device by name, such as =aggregate.dmg=        |
 | =-c=, =--channels=     | all                     | with =-d=, only these channels, such as =3= or =1,2=    |
 | =-o=, =--output=       | =/tmp/trans=            | where to save, without the extension                    |
@@ -99,6 +117,58 @@ run another path with =-o=.
 | =-m=, =--model=        |                         | a model, by name or path, on a server of its own        |
 | =--input=              |                         | translate an audio file instead of a device             |
 | =-v=, =--verbose=      |                         | cuts and timings on stderr                              |
+
+* Both languages: =--both=
+
+With =--both=, each phrase gets two lines, the Japanese above the
+English, whichever language is spoken.  The language is detected for
+each phrase, even with =-l ja=:
+
+| Spoken   | Japanese line                     | English line                 |
+|----------+-----------------------------------+------------------------------|
+| Japanese | what was said (whisper)           | whisper's translation        |
+| English  | its translation by =--ja-engine=  | what was said (whisper)      |
+| other    | what was said (whisper)           | whisper's translation        |
+
+** Why English speech needs a translation engine
+
+whisper translates only /into/ English: it is the one translation it
+was trained for.  It has no way to turn English speech into Japanese.
+Telling it the English is Japanese (=-l ja=, which is what
+=--ja-engine whisper= does) makes it write something that looks
+Japanese, but as a side effect, not a translation.  Tested on two
+recordings, about half its lines were wrong or missing, two said the
+opposite of what was said, some were left in English, and long phrases
+looped or came back empty.  The errors read as fluent Japanese, so
+nothing warns the reader.  (See =ai/comparison-translation-engines.org=.)
+
+whisper does write English speech down almost perfectly, so the
+Japanese line for English speech comes from that transcription, put
+into Japanese by a text translation engine.  On the same recordings,
+macOS's translation kept the meaning in every entry.
+
+Japanese speech doesn't use the engine: whisper's own translation into
+English was better than the engine's, as it works from the audio, not
+from a transcription that may have misheard words.
+
+** The engines
+
+=--ja-engine= is what translates English speech into Japanese:
+
+- =apple= (the default) :: macOS's Translation, on this Mac.  It runs
+  through =apple-translate.swift=, next to the script, compiled the
+  first time to =~/.cache/whisper-translate/=, and kept running, so its
+  model loads once.  About 0.04 s a word: under a second for a sentence,
+  3–4 s for a 20 s phrase.
+- =whisper= :: whisper told the speech is Japanese.  whisper can only
+  translate into English, so this isn't a translation: often wrong,
+  sometimes the opposite meaning, sometimes nothing.  See
+  =ai/comparison-translation-engines.org=.
+
+A line whisper or the engine couldn't produce is shown as a marker,
+such as =[no transcription]= or =[no Japanese: …]=, with the English
+kept.  Each phrase is translated as it was cut, even when it splits a
+sentence.
 
 * Choosing the model
 
@@ -162,7 +232,9 @@ With large-v3 on an M2 Max:
 - a live update: 0.55–0.7 s, whatever the length of the phrase;
 - a final translation: about 0.7 s after the phrase ends, which is
   =--pause= (0.7 s) after the speech ends;
-- with =--both=, twice that, as the phrase is transcribed too.
+- with =--both=: Japanese speech, twice that, as the phrase is
+  transcribed too; English speech, the transcription and then macOS's
+  translation, about 0.04 s a word (under a second for a sentence).
 
 The live text changes as the sentence grows; in Japanese the meaning
 settles once the verb, at the end, arrives.

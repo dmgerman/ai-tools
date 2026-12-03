@@ -8,7 +8,7 @@ the order the phrases were said.  The server needs a model that can
 translate (large-v3 can, large-v3-turbo can't).
 
     whisper-translate                     # any language, detected per phrase
-    whisper-translate -l ja --both        # Japanese, and show the Japanese too
+    whisper-translate -l ja --both        # Japanese and English, whichever is spoken
     whisper-translate -o ~/talk --vtt     # save to ~/talk.vtt, not /tmp/trans.txt
     whisper-translate --vtt --save-audio  # and the recording to /tmp/trans.wav
     whisper-translate -m medium           # another model, on a server of its own
@@ -39,6 +39,14 @@ With --save-audio, the recording is saved too, to the same path with
 killed.  Its time 0 is the subtitles' time 0.  It always starts over,
 also with --append.
 
+With --both, each phrase gets a Japanese line above its English one.
+Japanese speech: what was said, and whisper's translation.  English
+speech: what was said, and its translation into Japanese by --ja-engine:
+apple (the default), macOS's Translation, on device, or whisper, which
+is only whisper told the wrong language, and often wrong.  Other
+languages: what was said, and whisper's translation.  The language is
+detected for each phrase.
+
 With -m, a whisper.cpp server of the script's own is started with that
 model, on a free port, and stopped when the script ends; the shared
 server (-s) is left as it is.  The model is a name, for
@@ -56,6 +64,7 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -84,6 +93,9 @@ FRAME_SECONDS = FRAME / RATE
 # colour).  189 is a light lavender, 230 a light cream.
 SAID_STYLE = "\033[38;5;16;48;5;189m"
 ENGLISH_STYLE = "\033[38;5;16;48;5;230m"
+
+# Japanese: kana, kanji, and Japanese punctuation and full-width forms
+CJK = "\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef"
 
 # Whisper writes these for silence or noise; a phrase that is only one of
 # them is dropped.
@@ -120,7 +132,12 @@ def parse_args():
     parser.add_argument("--ratio", type=float, default=3.0,
                         help="how much louder than the background speech is (default %(default)s)")
     parser.add_argument("--both", action="store_true",
-                        help="also show what was said, in its language")
+                        help="also show what was said in its language; English speech in "
+                             "Japanese, see --ja-engine")
+    parser.add_argument("--ja-engine", choices=("apple", "whisper"), default="apple",
+                        help="with --both, what translates English speech into Japanese: "
+                             "apple, macOS's Translation, on device; or whisper, told the "
+                             "speech is Japanese, which is often wrong (default %(default)s)")
     parser.add_argument("-o", "--output", default="/tmp/trans",
                         help="save the translations here, a path without an extension: "
                              ".vtt is added with --vtt, .txt otherwise (default %(default)s)")
@@ -398,6 +415,26 @@ def open_audio(path):
     return file, audio
 
 
+def settings_note(args):
+    """A WebVTT NOTE block: when the recording started, the command and the settings."""
+    model = (f"{args.model}, on a server of its own" if args.model
+             else f"the shared server's, {args.server}")
+    device = args.input or args.device or "the system's microphone"
+    if args.device:
+        device += f", channels {args.channels or 'all'}"
+    lines = [f"whisper-translate, recording started {time.strftime('%Y-%m-%d %H:%M:%S')}",
+             "Command: " + shlex.join(["whisper-translate"] + sys.argv[1:]),
+             f"Model: {model}",
+             f"Language: {args.language}" + (f"; Japanese for English speech: {args.ja_engine}"
+                                              if args.both else ""),
+             f"Phrases: end after {args.pause} s of silence, at most {args.max_phrase} s, "
+             f"speech {args.ratio} times the background",
+             f"Input: {device}"]
+    # A NOTE can't hold "-->", nor a blank line, which ends it
+    text = "\n".join(line.replace("-->", "->") for line in lines if line.strip())
+    return f"NOTE {text}\n\n"
+
+
 def vtt_time(seconds):
     """SECONDS as a WebVTT timestamp, HH:MM:SS.mmm."""
     milliseconds = round(seconds * 1000)
@@ -422,14 +459,13 @@ class Display:
         self.output = open_output(args.output, args.append, "-o")
         self.vtt = args.vtt
         if self.vtt:
-            if self.output.tell() == 0:
-                self.output.write("WEBVTT\n\n")
-            else:
-                # Added to: the times of this recording start at 0 again
-                self.output.write(f"NOTE A new recording, "
-                                  f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+            note = settings_note(args)
+            # Added to, the file has its header: the note says where this
+            # recording starts, its times at 0 again
+            header = "WEBVTT\n\n" if self.output.tell() == 0 else ""
+            self.output.write(header + note)
             self.output.flush()
-            sys.stdout.write("WEBVTT\n\n")
+            sys.stdout.write("WEBVTT\n\n" + note)
             sys.stdout.flush()
         self.saved = 0
         self.closed = False
@@ -557,21 +593,32 @@ def multipart(fields, audio):
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def inference(server, audio, language, translate):
-    """Ask the server for the text of AUDIO; return it, trimmed."""
+def inference(server, audio, language, translate, detect=False):
+    """Ask the server for the text of AUDIO; return it, trimmed.
+
+    With DETECT, return (TEXT, LANGUAGE), LANGUAGE as whisper names it,
+    such as "english" or "japanese"; LANGUAGE should then be "auto"."""
     body, content_type = multipart({"language": language,
                                     "translate": "true" if translate else "false",
                                     "temperature": "0",
-                                    "response_format": "json"}, audio)
+                                    "response_format": "verbose_json" if detect else "json"},
+                                   audio)
     request = urllib.request.Request(f"{server}/inference", data=body,
                                      headers={"Content-Type": content_type})
     with urllib.request.urlopen(request, timeout=120) as response:
-        return json.loads(response.read().decode()).get("text", "").strip()
+        answer = json.loads(response.read().decode())
+    text = answer.get("text", "").strip()
+    if detect:
+        return text, answer.get("detected_language") or answer.get("language")
+    return text
 
 
 def clean(text):
     """TEXT without whisper's sound annotations, or None if nothing is left."""
     text = re.sub(r"\s*[\[(（【][^\])）】]*[\])）】]\s*", " ", text)
+    # whisper breaks its text into segments anywhere, even inside a word;
+    # Japanese has no spaces, so its segments are joined without one
+    text = re.sub(f"(?<=[{CJK}])\\s+(?=[{CJK}])", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text or text.lower() in HALLUCINATIONS:
         return None
@@ -605,6 +652,14 @@ class Server:
         with self.lock:
             return inference(self.args.server, audio, self.args.language, translate)
 
+    def transcribe(self, audio):
+        """What was said in AUDIO, as whisper wrote it, and its language.
+
+        The language is always detected, whatever -l says: it decides
+        which way the phrase is translated."""
+        with self.lock:
+            return inference(self.args.server, audio, "auto", False, detect=True)
+
     def translate_if_free(self, audio):
         """As `translate', or None at once when the server is busy."""
         if self.waiting or not self.lock.acquire(blocking=False):
@@ -627,21 +682,122 @@ def spoken_line(server, audio):
         raw = server.text(audio, False)
     except (urllib.error.URLError, OSError, ValueError) as err:
         return f"[transcription failed: {err}]"
-    if said := clean(raw):
-        return said
+    return clean(raw) or no_transcription(raw)
+
+
+def phrase_lines(args, server, japanese, audio):
+    """Return (ENGLISH, OTHER) for AUDIO: its English line, and the line above it.
+
+    OTHER is None without --both.  With --both and --ja-engine apple, the
+    phrase is transcribed first, its language detected: English speech is
+    its own English line, and JAPANESE translates it for the line above;
+    any other is translated by whisper, what was said going above.
+    ENGLISH None means nothing to show."""
+    if not args.both:
+        return server.translate(audio), None
+    if args.ja_engine == "whisper":
+        english = server.translate(audio)
+        return english, spoken_line(server, audio) if english else None
+    try:
+        raw, language = server.transcribe(audio)
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        english = server.translate(audio)
+        return english, f"[transcription failed: {err}]" if english else None
+    said = clean(raw)
+    if language == "english":
+        return (said, japanese.translate(said)) if said else (None, None)
+    english = server.translate(audio)
+    if not english:
+        return None, None
+    return english, said or no_transcription(raw)
+
+
+def no_transcription(raw):
+    """The marker for a phrase whisper wrote nothing usable for, RAW as it wrote it."""
     raw = re.sub(r"\s+", " ", raw).strip()
     return f"[no transcription; whisper returned {raw}]" if raw else "[no transcription]"
 
 
-def translator(args, server, display, phrases):
+class AppleTranslator:
+    """English into Japanese with macOS's Translation, on device.
+
+    Through apple-translate, a small Swift program next to this script,
+    compiled the first time to ~/.cache/whisper-translate and kept
+    running, so its model is loaded once.  Started in the background, as
+    compiling and loading take some seconds."""
+
+    SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "apple-translate.swift")
+    BINARY = os.path.expanduser("~/.cache/whisper-translate/apple-translate")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.error = None
+        self.ready = threading.Event()
+        threading.Thread(target=self._start, daemon=True).start()
+
+    def _start(self):
+        try:
+            if (not os.path.exists(self.BINARY)
+                    or os.path.getmtime(self.BINARY) < os.path.getmtime(self.SOURCE)):
+                os.makedirs(os.path.dirname(self.BINARY), exist_ok=True)
+                built = subprocess.run(["swiftc", "-O", "-o", self.BINARY, self.SOURCE],
+                                       capture_output=True, text=True)
+                if built.returncode:
+                    raise OSError(f"compiling {self.SOURCE} failed: "
+                                  f"{built.stderr.strip()[-300:]}")
+            self.proc = subprocess.Popen([self.BINARY, "en", "ja"], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True,
+                                         encoding="utf-8", start_new_session=True)
+            # The first translation loads the model
+            warm = self._ask("Hello.")
+            if warm.startswith("ERROR: "):
+                raise OSError(warm[len("ERROR: "):])
+        except OSError as err:
+            self.error = str(err)
+            print(f"[Apple translation unavailable: {self.error}]", file=sys.stderr, flush=True)
+        finally:
+            self.ready.set()
+
+    def _ask(self, text):
+        self.proc.stdin.write(text.replace("\n", " ") + "\n")
+        self.proc.stdin.flush()
+        answer = self.proc.stdout.readline()
+        if not answer:
+            raise OSError("apple-translate stopped")
+        return answer.strip()
+
+    def translate(self, english):
+        """ENGLISH in Japanese, or a marker saying why it isn't."""
+        self.ready.wait()
+        if self.error:
+            return f"[no Japanese: {self.error}]"
+        with self.lock:
+            try:
+                answer = self._ask(english)
+            except OSError as err:
+                return f"[no Japanese: {err}]"
+        if answer.startswith("ERROR: "):
+            return f"[no Japanese: {answer[len('ERROR: '):]}]"
+        return answer
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+def translator(args, server, display, phrases, japanese=None):
     """Translate the phrases in turn, showing each, until None comes."""
     while (item := phrases.get()) is not None:
         number, phrase, start, end = item
         audio = wav_bytes(phrase)
         started = time.monotonic()
         try:
-            english = server.translate(audio)
-            said = spoken_line(server, audio) if args.both and english else None
+            english, said = phrase_lines(args, server, japanese, audio)
         except (urllib.error.URLError, OSError, ValueError) as err:
             print(f"[server error: {err}]", file=sys.stderr, flush=True)
             english, said = None, None
@@ -781,6 +937,8 @@ def run(args):
     """Translate until the recording ends or stop is asked."""
     check_server(args.server)
     server = Server(args)
+    # English speech into Japanese, with --both: started now, as it loads
+    japanese = AppleTranslator() if args.both and args.ja_engine == "apple" else None
     display = Display(args)
     # (FILE, WAVE) the recording is saved to, with --save-audio
     recording = open_audio(args.audio) if args.audio else None
@@ -788,7 +946,8 @@ def run(args):
     # One phrase so far at a time; a newer one replaces one not taken yet
     live = queue.Queue(maxsize=1)
     # Daemons, so that a second Ctrl-C doesn't wait for a translation under way
-    workers = [threading.Thread(target=translator, args=(args, server, display, phrases),
+    workers = [threading.Thread(target=translator,
+                                args=(args, server, display, phrases, japanese),
                                 daemon=True)]
     if args.live:
         workers.append(threading.Thread(target=live_translator, args=(server, display, live),
@@ -845,6 +1004,8 @@ def run(args):
         except KeyboardInterrupt:
             pass
         display.close()
+        if japanese:
+            japanese.close()
         if recording:
             recording[1].close()
             recording[0].close()
