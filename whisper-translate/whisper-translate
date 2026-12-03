@@ -598,8 +598,12 @@ class Server:
 
     def translate(self, audio, translate=True):
         """Ask for the text of AUDIO, in English with TRANSLATE; None if nothing."""
+        return clean(self.text(audio, translate))
+
+    def text(self, audio, translate=True):
+        """As `translate', but the text as whisper wrote it, not cleaned."""
         with self.lock:
-            return clean(inference(self.args.server, audio, self.args.language, translate))
+            return inference(self.args.server, audio, self.args.language, translate)
 
     def translate_if_free(self, audio):
         """As `translate', or None at once when the server is busy."""
@@ -611,6 +615,24 @@ class Server:
             self.lock.release()
 
 
+def spoken_line(server, audio):
+    """What was said in AUDIO, in its language, for --both.
+
+    When there is nothing to show, a marker saying so, rather than nothing:
+    whisper may return only one of its stock subtitle credits, such as
+    "(字幕視聴者の声)", which `clean' removes, as it does on long phrases
+    told the wrong language; or the request may fail.  The English is kept
+    either way."""
+    try:
+        raw = server.text(audio, False)
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        return f"[transcription failed: {err}]"
+    if said := clean(raw):
+        return said
+    raw = re.sub(r"\s+", " ", raw).strip()
+    return f"[no transcription; whisper returned {raw}]" if raw else "[no transcription]"
+
+
 def translator(args, server, display, phrases):
     """Translate the phrases in turn, showing each, until None comes."""
     while (item := phrases.get()) is not None:
@@ -619,7 +641,7 @@ def translator(args, server, display, phrases):
         started = time.monotonic()
         try:
             english = server.translate(audio)
-            said = server.translate(audio, False) if args.both and english else None
+            said = spoken_line(server, audio) if args.both and english else None
         except (urllib.error.URLError, OSError, ValueError) as err:
             print(f"[server error: {err}]", file=sys.stderr, flush=True)
             english, said = None, None
