@@ -371,6 +371,9 @@ def open_output(path, append, option):
                  f"give this one another file with {option}")
     if not append:
         file.truncate(0)
+        # Opened to append, it is still at the old end: tell() must say 0,
+        # so that a new WebVTT file gets its header
+        file.seek(0)
     return file
 
 
