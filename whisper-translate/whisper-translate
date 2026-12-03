@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Translate speech to English as it is spoken, with a local whisper.cpp server.
+
+Records the microphone with sox, cuts the speech into phrases at the
+pauses, and sends each phrase to the whisper.cpp server with
+translate=true; each English translation is printed as it arrives, in
+the order the phrases were said.  The server needs a model that can
+translate (large-v3 can, large-v3-turbo can't).
+
+    whisper-translate                     # any language, detected per phrase
+    whisper-translate -l ja --both        # Japanese, and show the Japanese too
+    whisper-translate -o ~/talk --vtt     # save to ~/talk.vtt, not /tmp/trans.txt
+    whisper-translate --vtt --save-audio  # and the recording to /tmp/trans.wav
+    whisper-translate --input talk.wav    # a recording instead of the microphone
+    whisper-translate --interactive=no    # only the final text, plain, on stdout
+
+Interactive (the default, on a terminal): the phrase being said is
+translated as often as the server answers while it is said, shown
+dimmed and corrected in place, with a level bar; its final translation
+replaces it after the pause.  Final text is black on a light band, one
+colour per language.  Only while speech is heard: whisper invents text
+from silence and noise.  With --interactive=no, or when stdout is not a
+terminal, each final translation is simply written to stdout.
+
+The translations are saved to /tmp/trans.txt (-o, without the
+extension), each as it is
+printed, so the file is complete even if the script is killed; each run
+starts the file over, unless --append.  With --both, what was said is
+saved above its translation.
+
+With --vtt, the screen and the file are WebVTT subtitles, saved to
+/tmp/trans.vtt: each cue from the start of its phrase to the end of its
+speech, timed from the start of the recording.  With --interactive=no,
+stdout is then a WebVTT file of its own.
+
+With --save-audio, the recording is saved too, to the same path with
+.wav: 16 kHz mono, as it was heard, playable even if the script is
+killed.  Its time 0 is the subtitles' time 0.  It always starts over,
+also with --append.
+
+Stop with Ctrl-C; the phrase being said is still translated and saved.
+"""
+
+import argparse
+import array
+import fcntl
+import io
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+import wave
+
+RATE = 16000
+FRAME = 480                  # samples: 30 ms
+FRAME_SECONDS = FRAME / RATE
+
+# The final text: black on a light band, one colour per language, from the
+# 256-colour palette, which every terminal has (Terminal.app has no 24-bit
+# colour).  189 is a light lavender, 230 a light cream.
+SAID_STYLE = "\033[38;5;16;48;5;189m"
+ENGLISH_STYLE = "\033[38;5;16;48;5;230m"
+
+# Whisper writes these for silence or noise; a phrase that is only one of
+# them is dropped.
+HALLUCINATIONS = {
+    "thank you", "thank you.", "thanks for watching!", "thank you for watching.",
+    "thank you for watching!", "thanks for watching.", "you", "bye.", "bye!",
+    "please subscribe.", "i'm sorry.", ".", "...",
+}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Translate speech to English as it is spoken, with a whisper.cpp server.")
+    parser.add_argument("-l", "--language", default="auto",
+                        help="spoken language, such as ja; default auto, detected per phrase")
+    parser.add_argument("-s", "--server", default="http://127.0.0.1:8080",
+                        help="whisper.cpp server (default %(default)s)")
+    parser.add_argument("-d", "--device", default=None,
+                        help="input device, by name, such as aggregate.dmg; default the "
+                             "system's.  A named device is recorded with ffmpeg, all its "
+                             "channels mixed into one")
+    parser.add_argument("-c", "--channels", default=None,
+                        help="with --device, only these channels, counted from 1, such as "
+                             "3 or 1,2; default all of them")
+    parser.add_argument("-p", "--pause", type=float, default=0.7,
+                        help="seconds of silence that end a phrase (default %(default)s)")
+    parser.add_argument("--max-phrase", type=float, default=20.0,
+                        help="longest phrase, in seconds, before it is cut anyway "
+                             "(default %(default)s)")
+    parser.add_argument("--ratio", type=float, default=3.0,
+                        help="how much louder than the background speech is (default %(default)s)")
+    parser.add_argument("--both", action="store_true",
+                        help="also show what was said, in its language")
+    parser.add_argument("-o", "--output", default="/tmp/trans",
+                        help="save the translations here, a path without an extension: "
+                             ".vtt is added with --vtt, .txt otherwise (default %(default)s)")
+    parser.add_argument("--append", action="store_true",
+                        help="add to the files rather than start them over")
+    parser.add_argument("--save-audio", action="store_true",
+                        help="save the recording to the same path as -o, with .wav")
+    parser.add_argument("--vtt", action="store_true",
+                        help="write WebVTT subtitles, timed from the start of the recording, "
+                             "to the screen and the file")
+    parser.add_argument("--input", default=None,
+                        help="translate this audio file, at the speed it was recorded, "
+                             "instead of the microphone")
+    parser.add_argument("--interactive", choices=("yes", "no"), default="yes",
+                        help="yes: show the phrase being said as it goes, and colours; "
+                             "no: only write the final text to stdout (default %(default)s; "
+                             "no when stdout is not a terminal)")
+    # Before --interactive, the progress was asked for with --live
+    parser.add_argument("--live", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--live-interval", type=float, default=0.0,
+                        help="seconds between translations of the phrase being said; "
+                             "default 0, each as soon as the last one came back")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="show levels, cuts and timings on stderr")
+    args = parser.parse_args()
+    extension = ".vtt" if args.vtt else ".txt"
+    # Given with its extension already, it isn't added twice
+    base = args.output[:-len(extension)] if args.output.endswith(extension) else args.output
+    args.output = base + extension
+    args.audio = base + ".wav" if args.save_audio else None
+    # Redrawing and colours need a terminal
+    args.interactive = args.interactive == "yes" and sys.stdout.isatty()
+    args.live = args.interactive
+    return args
+
+
+# Recording
+
+def device_channels(name):
+    """The number of input channels of the macOS audio device NAME."""
+    try:
+        listing = json.loads(subprocess.run(["system_profiler", "SPAudioDataType", "-json"],
+                                            capture_output=True, text=True).stdout)
+        devices = listing["SPAudioDataType"][0]["_items"]
+    except (OSError, ValueError, KeyError, IndexError):
+        sys.exit("Can't list the audio devices with system_profiler")
+    inputs = {d["_name"]: d.get("coreaudio_device_input", 0) for d in devices}
+    if not inputs.get(name):
+        names = ", ".join(n for n, count in inputs.items() if count)
+        sys.exit(f"No input device {name!r}; the input devices are: {names}")
+    return int(inputs[name])
+
+
+def record_command(args):
+    """The command writing 16 kHz, 16-bit mono samples to stdout.
+
+    sox for a file or the default device; ffmpeg for a named one, since
+    sox's coreaudio input gives only two channels of an aggregate device."""
+    if args.device:
+        count = device_channels(args.device)
+        wanted = ([int(c) for c in args.channels.split(",")] if args.channels
+                  else list(range(1, count + 1)))
+        if not all(1 <= c <= count for c in wanted):
+            sys.exit(f"{args.device} has channels 1 to {count}")
+        # Summed, each channel as loud as it was
+        mix = "+".join(f"c{c - 1}" for c in wanted)
+        return ["ffmpeg", "-nostdin", "-loglevel", "error", "-fflags", "nobuffer",
+                "-f", "avfoundation", "-i", f":{args.device}",
+                "-af", f"pan=mono|c0={mix}", "-ar", str(RATE),
+                "-f", "s16le", "-flush_packets", "1", "-"]
+    source = [args.input] if args.input else ["-d"]
+    return ["sox", "-q", "-V1", *source,
+            "-t", "raw", "-r", str(RATE), "-c", "1", "-b", "16", "-e", "signed-integer", "-"]
+
+
+# Set by the first Ctrl-C: stop recording, translate the last phrase, save
+stop_requested = threading.Event()
+
+
+def request_stop(_signal, _frame):
+    """Stop at the next frame; a second time, stop at once."""
+    if stop_requested.is_set():
+        raise KeyboardInterrupt
+    stop_requested.set()
+
+
+def frames(args):
+    """Yield 30 ms frames of samples, as bytes, until the recording ends or stop is asked.
+
+    The recorder gets a session of its own, so that Ctrl-C reaches only
+    this script: sox takes it as "skip to the next file" and goes on."""
+    proc = subprocess.Popen(record_command(args), stdout=subprocess.PIPE,
+                            start_new_session=True)
+    size = FRAME * 2
+    start = time.monotonic()
+    count = 0
+    try:
+        while not stop_requested.is_set():
+            data = proc.stdout.read(size)
+            if len(data) < size:
+                return
+            # A file comes as fast as sox reads it: pace it as if it were spoken
+            if args.input:
+                count += 1
+                ahead = start + count * FRAME_SECONDS - time.monotonic()
+                if ahead > 0:
+                    time.sleep(ahead)
+            yield data
+    finally:
+        proc.terminate()
+        # A recorder blocked writing to a pipe nobody reads would never exit
+        proc.stdout.close()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def level(frame):
+    """The RMS level of a frame."""
+    samples = array.array("h", frame)
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
+class Segmenter:
+    """Cuts the frames into phrases at the pauses after speech.
+
+    Speech is a frame some times louder than the background noise, which
+    is the quietest tenth of the last ten seconds.  A phrase ends after
+    `pause` seconds of silence following speech; a little of the audio
+    before speech starts is kept, so the first word isn't clipped."""
+
+    def __init__(self, args):
+        self.pause_frames = round(args.pause / FRAME_SECONDS)
+        self.max_frames = round(args.max_phrase / FRAME_SECONDS)
+        self.ratio = args.ratio
+        self.verbose = args.verbose
+        self.levels = []
+        self.preroll = []
+        self.phrase = []
+        self.speech = 0
+        self.quiet = 0
+        self.loud = 0
+        # Numbers the phrases, so that a translation is matched to its phrase
+        self.count = 0
+        # How much louder than the background the last frame was
+        self.loudness = 0.0
+        # Frames since the recording started; where the phrase being said
+        # starts, and where its speech ends so far
+        self.position = 0
+        self.start = 0
+        self.speech_end = 0
+
+    def noise(self):
+        if len(self.levels) < 10:
+            return None
+        return max(30.0, sorted(self.levels)[len(self.levels) // 10])
+
+    def add(self, frame):
+        """Add a frame; return a finished phrase, see `cut', or None."""
+        self.position += 1
+        value = level(frame)
+        noise = self.noise()
+        self.levels = (self.levels + [value])[-330:]
+        self.loudness = value / noise if noise else 0.0
+        loud = noise is not None and value > self.ratio * noise
+        self.loud = self.loud + 1 if loud else 0
+        # Speech once it has been loud for 60 ms: a click is not speech
+        speaking = self.loud >= 2
+
+        if not self.phrase and not speaking:
+            self.preroll = (self.preroll + [frame])[-10:]
+            return None
+        if not self.phrase:
+            self.phrase = self.preroll
+            self.preroll = []
+            self.count += 1
+            self.start = self.position - 1 - len(self.phrase)
+        self.phrase.append(frame)
+        if speaking:
+            self.speech += 1
+            self.quiet = 0
+            self.speech_end = self.position
+        else:
+            self.quiet += 1
+        if self.quiet >= self.pause_frames or len(self.phrase) >= self.max_frames:
+            return self.cut()
+        return None
+
+    def cut(self):
+        """End the phrase being said; return it, or None if it holds no speech.
+
+        As (NUMBER, AUDIO, START, END): START and END in seconds from the
+        start of the recording, from where the phrase starts to where its
+        speech ends."""
+        phrase, speech = self.phrase, self.speech
+        self.phrase, self.speech, self.quiet = [], 0, 0
+        if self.verbose:
+            print(f"[cut {len(phrase) * FRAME_SECONDS:.1f}s, "
+                  f"{speech * FRAME_SECONDS:.1f}s speech]", file=sys.stderr)
+        # Less than a quarter second of speech: a cough or a click
+        if speech * FRAME_SECONDS < 0.25:
+            return None
+        return (self.count, b"".join(phrase),
+                self.start * FRAME_SECONDS, self.speech_end * FRAME_SECONDS)
+
+    def so_far(self):
+        """(NUMBER, AUDIO) of the phrase being said, once it has speech, or None."""
+        if self.speech * FRAME_SECONDS < 0.3:
+            return None
+        return (self.count, b"".join(self.phrase))
+
+    def meter(self):
+        """A bar as high as the sound is loud, while a phrase is said; else None."""
+        if not self.phrase:
+            return None
+        bars = "▁▂▃▄▅▆▇█"
+        if self.loudness <= 1:
+            return bars[0]
+        return bars[min(len(bars) - 1, int(math.log2(self.loudness) * 1.5))]
+
+
+# Showing the text
+
+def width(text):
+    """The number of terminal columns TEXT takes."""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def open_output(path, append, option):
+    """Open PATH to write to, or to add to with APPEND; exit saying why it can't be.
+    OPTION is the option that names it, for the message."""
+    try:
+        # Opened without truncating, so that one another run is writing is
+        # left alone if it is locked
+        file = open(path, "a", encoding="utf-8")
+    except OSError as err:
+        sys.exit(f"Can't write {os.path.abspath(path)} ({option}): {err.strerror}")
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"Another whisper-translate is writing {os.path.abspath(path)}; "
+                 f"give this one another file with {option}")
+    if not append:
+        file.truncate(0)
+    return file
+
+
+def open_audio(path):
+    """Open the WAV file PATH to save the recording to, locked as `open_output' does."""
+    try:
+        # Read-write without truncating: wave rewrites the header as it goes,
+        # which a file opened to append can't
+        file = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), "r+b")
+    except OSError as err:
+        sys.exit(f"Can't write {os.path.abspath(path)} (--save-audio): {err.strerror}")
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"Another whisper-translate is writing {os.path.abspath(path)}; "
+                 f"give this one another file with -o")
+    file.truncate(0)
+    audio = wave.open(file, "wb")
+    audio.setnchannels(1)
+    audio.setsampwidth(2)
+    audio.setframerate(RATE)
+    return file, audio
+
+
+def vtt_time(seconds):
+    """SECONDS as a WebVTT timestamp, HH:MM:SS.mmm."""
+    milliseconds = round(seconds * 1000)
+    hours, milliseconds = divmod(milliseconds, 3_600_000)
+    minutes, milliseconds = divmod(milliseconds, 60_000)
+    return f"{hours:02d}:{minutes:02d}:{milliseconds / 1000:06.3f}"
+
+
+class Display:
+    """Prints the translations, with the phrase being said below them.
+
+    The phrase being said is dimmed, and redrawn in place each time its
+    translation so far changes, however many lines it wraps to; a final
+    translation is printed above it.  Not interactive, only the final
+    translations are printed.  With --vtt, each as a WebVTT cue, on the
+    screen and in the file."""
+
+    def __init__(self, args):
+        self.live = args.live
+        self.color = args.interactive
+        self.path = args.output
+        self.output = open_output(args.output, args.append, "-o")
+        self.vtt = args.vtt
+        if self.vtt:
+            if self.output.tell() == 0:
+                self.output.write("WEBVTT\n\n")
+            else:
+                # Added to: the times of this recording start at 0 again
+                self.output.write(f"NOTE A new recording, "
+                                  f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+            self.output.flush()
+            sys.stdout.write("WEBVTT\n\n")
+            sys.stdout.flush()
+        self.saved = 0
+        self.closed = False
+        self.lock = threading.Lock()
+        self.rows = 0            # rows the provisional text takes
+        self.provisional = None  # (NUMBER, TEXT)
+        self.mark = None         # the level bar while a phrase is said
+        self.done = 0            # the last phrase with its final translation
+
+    def _clear(self):
+        if self.rows:
+            up = f"\033[{self.rows - 1}A" if self.rows > 1 else ""
+            sys.stdout.write(f"\r{up}\033[J")
+            self.rows = 0
+
+    def _draw(self):
+        text = " ".join(part for part in (self.provisional and self.provisional[1], self.mark)
+                        if part)
+        if text:
+            columns = shutil.get_terminal_size().columns
+            sys.stdout.write(f"\033[2m{text}\033[0m")
+            self.rows = max(1, -(-width(text) // columns))
+        sys.stdout.flush()
+
+    def _line(self, text, style):
+        """Write TEXT as a line in STYLE, its band filling the rest of its last row."""
+        if not self.color:
+            sys.stdout.write(text + "\n")
+            return
+        columns = shutil.get_terminal_size().columns
+        # Erasing to the end of the row fills it with the band; not when the
+        # text ends at the last column, where it would erase that character
+        fill = "\033[K" if width(text) % columns else ""
+        sys.stdout.write(f"{style}{text}{fill}\033[0m\n")
+
+    def activity(self, mark):
+        """Show MARK, a level bar, after the phrase being said; None for none."""
+        with self.lock:
+            if not self.closed and mark != self.mark:
+                self._clear()
+                self.mark = mark
+                self._draw()
+
+    def show_provisional(self, number, text):
+        """Show TEXT as the translation so far of the phrase NUMBER."""
+        with self.lock:
+            if self.closed or number <= self.done:
+                return
+            self._clear()
+            self.provisional = (number, text)
+            self._draw()
+
+    def final(self, number, english, said=None, times=None):
+        """Print the final translation ENGLISH of the phrase NUMBER, and SAID.
+
+        TIMES is (START, END) of the phrase, in seconds from the start of
+        the recording, for its subtitle."""
+        with self.lock:
+            # One still coming after a second Ctrl-C is dropped
+            if self.closed:
+                return
+            self._clear()
+            self.done = max(self.done, number)
+            if self.provisional and self.provisional[0] <= self.done:
+                self.provisional = None
+            if english:
+                if self.vtt:
+                    timing = f"{vtt_time(times[0])} --> {vtt_time(times[1])}"
+                    sys.stdout.write(timing + "\n")
+                    self.output.write(timing + "\n")
+                if said:
+                    self._line(said, SAID_STYLE)
+                    self.output.write(said + "\n")
+                self._line(english, ENGLISH_STYLE)
+                self.output.write(english + "\n")
+                # A blank line ends a cue
+                if self.vtt:
+                    sys.stdout.write("\n")
+                    self.output.write("\n")
+                self.saved += 1
+            self.output.flush()
+            self._draw()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._clear()
+            sys.stdout.flush()
+            self.output.close()
+            print(f"Saved {self.saved} translation{'' if self.saved == 1 else 's'} "
+                  f"to {self.path}", file=sys.stderr, flush=True)
+
+    def stopping(self):
+        """Say that the last phrase is being finished, below the phrase being said."""
+        with self.lock:
+            self._clear()
+            self.mark = None
+            print("Stopping: translating the last phrase...", file=sys.stderr, flush=True)
+            self._draw()
+
+
+# Transcribing
+
+def wav_bytes(samples):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        out.writeframes(samples)
+    return buffer.getvalue()
+
+
+def multipart(fields, audio):
+    """Return (body, content type) for a multipart/form-data request."""
+    boundary = uuid.uuid4().hex
+    parts = []
+    for name, value in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+                     f'\r\n\r\n{value}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                 f'filename="phrase.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode())
+    parts.append(audio)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def inference(server, audio, language, translate):
+    """Ask the server for the text of AUDIO; return it, trimmed."""
+    body, content_type = multipart({"language": language,
+                                    "translate": "true" if translate else "false",
+                                    "temperature": "0",
+                                    "response_format": "json"}, audio)
+    request = urllib.request.Request(f"{server}/inference", data=body,
+                                     headers={"Content-Type": content_type})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.loads(response.read().decode()).get("text", "").strip()
+
+
+def clean(text):
+    """TEXT without whisper's sound annotations, or None if nothing is left."""
+    text = re.sub(r"\s*[\[(（【][^\])）】]*[\])）】]\s*", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or text.lower() in HALLUCINATIONS:
+        return None
+    return text
+
+
+class Server:
+    """The server, asked one thing at a time: it transcribes one at a time.
+
+    A final translation waits its turn; a live one is only asked when
+    the server is free and no final one waits, so that live ones never
+    hold the final ones up."""
+
+    def __init__(self, args):
+        self.args = args
+        self.lock = threading.Lock()
+        self.count_lock = threading.Lock()
+        self.waiting = 0
+
+    def queued(self, change):
+        """Count a final translation as waiting (CHANGE 1) or done (-1)."""
+        with self.count_lock:
+            self.waiting += change
+
+    def translate(self, audio, translate=True):
+        """Ask for the text of AUDIO, in English with TRANSLATE; None if nothing."""
+        with self.lock:
+            return clean(inference(self.args.server, audio, self.args.language, translate))
+
+    def translate_if_free(self, audio):
+        """As `translate', or None at once when the server is busy."""
+        if self.waiting or not self.lock.acquire(blocking=False):
+            return None
+        try:
+            return clean(inference(self.args.server, audio, self.args.language, True))
+        finally:
+            self.lock.release()
+
+
+def translator(args, server, display, phrases):
+    """Translate the phrases in turn, showing each, until None comes."""
+    while (item := phrases.get()) is not None:
+        number, phrase, start, end = item
+        audio = wav_bytes(phrase)
+        started = time.monotonic()
+        try:
+            english = server.translate(audio)
+            said = server.translate(audio, False) if args.both and english else None
+        except (urllib.error.URLError, OSError, ValueError) as err:
+            print(f"[server error: {err}]", file=sys.stderr, flush=True)
+            english, said = None, None
+        finally:
+            server.queued(-1)
+        if args.verbose:
+            print(f"[{time.monotonic() - started:.1f}s]", file=sys.stderr)
+        display.final(number, english, said, (start, end))
+
+
+def live_translator(server, display, live):
+    """Translate the phrase being said whenever it comes, until None comes."""
+    while (item := live.get()) is not None:
+        number, phrase = item
+        try:
+            english = server.translate_if_free(wav_bytes(phrase))
+        except (urllib.error.URLError, OSError, ValueError):
+            english = None
+        if english:
+            display.show_provisional(number, english)
+
+
+def check_server(server):
+    try:
+        with urllib.request.urlopen(f"{server}/health", timeout=3) as response:
+            response.read()
+    except (urllib.error.URLError, OSError) as err:
+        sys.exit(f"No whisper server answers at {server}: {err}")
+
+
+def main():
+    args = parse_args()
+    # Closing the terminal or kill stop it as Ctrl-C does
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, request_stop)
+    check_server(args.server)
+    server = Server(args)
+    display = Display(args)
+    # (FILE, WAVE) the recording is saved to, with --save-audio
+    recording = open_audio(args.audio) if args.audio else None
+    phrases = queue.Queue()
+    # One phrase so far at a time; a newer one replaces one not taken yet
+    live = queue.Queue(maxsize=1)
+    # Daemons, so that a second Ctrl-C doesn't wait for a translation under way
+    workers = [threading.Thread(target=translator, args=(args, server, display, phrases),
+                                daemon=True)]
+    if args.live:
+        workers.append(threading.Thread(target=live_translator, args=(server, display, live),
+                                        daemon=True))
+    for worker in workers:
+        worker.start()
+
+    def send(phrase):
+        server.queued(1)
+        phrases.put(phrase)
+
+    segmenter = Segmenter(args)
+    last_live = 0.0
+    print("Listening; Ctrl-C to stop.", file=sys.stderr, flush=True)
+    try:
+        for index, frame in enumerate(frames(args)):
+            if recording:
+                # Its header is rewritten each time, so the file is always whole
+                recording[1].writeframes(frame)
+            phrase = segmenter.add(frame)
+            # The level bar, about ten times a second
+            if args.live and index % 3 == 0:
+                display.activity(segmenter.meter())
+            if phrase:
+                send(phrase)
+            elif args.live and time.monotonic() - last_live >= args.live_interval:
+                so_far = segmenter.so_far()
+                if so_far:
+                    last_live = time.monotonic()
+                    try:
+                        live.get_nowait()
+                    except queue.Empty:
+                        pass
+                    live.put_nowait(so_far)
+        if stop_requested.is_set():
+            display.stopping()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # The phrase being said when it stopped
+        last = segmenter.cut()
+        if last:
+            send(last)
+        phrases.put(None)
+        if args.live:
+            try:
+                live.get_nowait()
+            except queue.Empty:
+                pass
+            live.put(None)
+        try:
+            for worker in workers:
+                worker.join()
+        except KeyboardInterrupt:
+            pass
+        display.close()
+        if recording:
+            recording[1].close()
+            recording[0].close()
+            print(f"Saved the recording to {args.audio}", file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    main()

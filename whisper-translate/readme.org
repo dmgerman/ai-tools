@@ -1,0 +1,140 @@
+#+title: whisper-translate
+#+author: dmg
+
+* Overview
+
+Translates speech into English as it is spoken.  =whisper-translate=
+records the microphone (or any input device), cuts the speech into
+phrases at the pauses, and sends each phrase to a local whisper.cpp
+server, which translates it.  Each English sentence appears about 1–2
+seconds after the pause that ends it.
+
+While a phrase is being said, its translation so far is shown dimmed and
+corrected in place, updated about every 0.6 seconds, with a level bar
+that moves with the voice.  When the phrase ends, the final translation
+replaces it.
+
+Everything runs locally: nothing is sent anywhere but the whisper.cpp
+server on this machine.
+
+* Requirements
+
+- A whisper.cpp server (=whisper-server=), on =127.0.0.1:8080= by default,
+  with a model that can translate: =ggml-large-v3.bin=.  The turbo model
+  (=large-v3-turbo=) can't translate: it was trained without
+  translation, and writes nonsense when asked to.
+- =sox=, to record the default microphone and to read audio files.
+- =ffmpeg=, to record a named input device (=-d=).
+- Python 3, standard library only.
+
+On this machine the server is started by Hammerspoon (=hs_whisper-gt=),
+with =/usr/local/whisper/ggml-model.bin= linked to the large-v3 model.
+
+* Usage
+
+#+begin_src bash
+whisper-translate                          # any language, detected per phrase
+whisper-translate -l ja --both             # Japanese, shown above its English
+whisper-translate -d aggregate.dmg         # record another input device
+whisper-translate -o ~/meeting --vtt --save-audio
+                                           # ~/meeting.vtt and ~/meeting.wav
+whisper-translate --input talk.wav         # a recording, at real-time speed
+whisper-translate --interactive=no         # only the final text, plain
+#+end_src
+
+Stop with Ctrl-C: the phrase being said is still translated and saved.
+A second Ctrl-C stops at once.
+
+* Output
+
+** On the screen
+
+Interactive (the default, on a terminal):
+- the phrase being said: dimmed, corrected in place as it grows, with a
+  level bar;
+- final text: black on a light band, lavender for the language spoken
+  (with =--both=), cream for English.
+
+With =--interactive=no=, or when stdout is not a terminal, each final
+translation is simply written to stdout.
+
+** Files
+
+- =-o PATH= :: where to save, without the extension (default
+  =/tmp/trans=).  =.txt= is added, or =.vtt= with =--vtt=.  Each
+  translation is written as soon as it is final, so the file is complete
+  even if the script is killed.  Each run starts the file over, unless
+  =--append=.
+- =--vtt= :: the screen and the file are WebVTT subtitles.  Each cue runs
+  from the start of its phrase to the end of its speech, timed from the
+  start of the recording.  With =--both=, a cue holds the spoken line
+  above the English.
+- =--save-audio= :: the recording is saved to the same path with =.wav=
+  (16 kHz mono, exactly what was translated).  It shares the subtitles'
+  time 0, so a player can show the =.vtt= with the =.wav=.  The file is
+  playable even if the script is killed.
+
+A file another =whisper-translate= is writing is refused: give the second
+run another path with =-o=.
+
+* Options
+
+| Option                 | Default                 | What it does                                            |
+|------------------------+-------------------------+---------------------------------------------------------|
+| =-l=, =--language=     | =auto=                  | the spoken language, such as =ja=                       |
+| =--both=               |                         | also show and save what was said                        |
+| =-d=, =--device=       | the system's microphone | an input device by name, such as =aggregate.dmg=        |
+| =-c=, =--channels=     | all                     | with =-d=, only these channels, such as =3= or =1,2=    |
+| =-o=, =--output=       | =/tmp/trans=            | where to save, without the extension                    |
+| =--vtt=                |                         | WebVTT on the screen and in the file                    |
+| =--save-audio=         |                         | also save the recording, as =.wav=                      |
+| =--append=             |                         | add to the text or VTT file instead of starting it over |
+| =--interactive=        | =yes=                   | =no=: only the final text, plain                        |
+| =-p=, =--pause=        | 0.7                     | seconds of silence that end a phrase                    |
+| =--max-phrase=         | 20                      | longest phrase, in seconds                              |
+| =--ratio=              | 3                       | how much louder than the background speech is           |
+| =--live-interval=      | 0                       | seconds between live updates; 0 is as fast as possible  |
+| =-s=, =--server=       | =http://127.0.0.1:8080= | the whisper.cpp server                                  |
+| =--input=              |                         | translate an audio file instead of a device             |
+| =-v=, =--verbose=      |                         | cuts and timings on stderr                              |
+
+* Recording a device with several channels
+
+A named device is recorded with ffmpeg, and all its channels are added
+into one: sox's CoreAudio input gives only two channels of an aggregate
+device.  =aggregate.dmg= has three: channels 1–2 are the computer's
+audio (BlackHole 2ch), channel 3 the microphone.  So by default both
+sides of a call are translated; =-c 1,2= translates only the computer's
+audio, =-c 3= only the microphone.
+
+* How it works
+
+- *Phrases.*  Speech is a 30 ms frame some times louder (=--ratio=) than
+  the background noise, the quietest tenth of the last ten seconds.  A
+  phrase ends after =--pause= seconds of silence; 0.3 s of audio before
+  the speech is kept, so its first word isn't clipped.  Coughs and clicks
+  (under 0.25 s of speech) are dropped.
+- *Translation.*  Each phrase goes to the server's =/inference= with
+  =translate=true=, in order.  The stock phrases whisper invents from
+  silence ("Thank you for watching.") are dropped.
+- *Live text.*  Only while speech is heard: the phrase so far is sent
+  whenever the server is free and no final translation waits, so live
+  updates never delay the final text.  Sending audio during silence
+  would make whisper invent sentences, which is why whisper.cpp's own
+  =whisper-stream= isn't used: it transcribes continuously, and in 25 s
+  of room noise it produced sentences no filter can tell from speech.
+- *Ctrl-C.*  The recorder runs in a session of its own, so Ctrl-C reaches
+  only the script, which then stops the recorder itself.  (sox takes
+  Ctrl-C as "skip to the next file" and goes on.)
+
+* Timings
+
+With large-v3 on an M2 Max:
+
+- a live update: 0.55–0.7 s, whatever the length of the phrase;
+- a final translation: about 0.7 s after the phrase ends, which is
+  =--pause= (0.7 s) after the speech ends;
+- with =--both=, twice that, as the phrase is transcribed too.
+
+The live text changes as the sentence grows; in Japanese the meaning
+settles once the verb, at the end, arrives.
