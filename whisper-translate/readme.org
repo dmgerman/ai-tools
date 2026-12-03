@@ -38,6 +38,7 @@ whisper-translate -l ja --both             # Japanese, shown above its English
 whisper-translate -d aggregate.dmg         # record another input device
 whisper-translate -o ~/meeting --vtt --save-audio
                                            # ~/meeting.vtt and ~/meeting.wav
+whisper-translate -m medium                # another model, on a server of its own
 whisper-translate --input talk.wav         # a recording, at real-time speed
 whisper-translate --interactive=no         # only the final text, plain
 #+end_src
@@ -95,8 +96,35 @@ run another path with =-o=.
 | =--ratio=              | 3                       | how much louder than the background speech is           |
 | =--live-interval=      | 0                       | seconds between live updates; 0 is as fast as possible  |
 | =-s=, =--server=       | =http://127.0.0.1:8080= | the whisper.cpp server                                  |
+| =-m=, =--model=        |                         | a model, by name or path, on a server of its own        |
 | =--input=              |                         | translate an audio file instead of a device             |
 | =-v=, =--verbose=      |                         | cuts and timings on stderr                              |
+
+* Choosing the model
+
+By default the shared server on port 8080 is used, with whatever model
+it has.  =-m= translates with another model instead, without touching
+that server, which other tools use too: it starts a whisper.cpp server
+of its own with that model on a free port, and stops it when the script
+ends, Ctrl-C included.
+
+- =-m NAME= :: =/usr/local/whisper/ggml-NAME.bin=, such as =large-v3= or
+  =medium=.  A name that isn't there lists the ones that are.
+- =-m PATH= :: any model file, such as =-m ~/models/ggml-large-v2.bin=.
+
+The turbo models are refused: they were trained without translation.
+=-m= and =-s= can't be given together.
+
+Starting takes a few seconds: the model loads (large-v3 in about 3 s),
+and one request on a second of silence prepares the GPU code, so the
+first phrase isn't slow.  The server's output goes to a log in the
+temporary directory, deleted when it stops, and kept if it fails to
+start; the error names it.
+
+| Model    | Live update | Quality                          |
+|----------+-------------+----------------------------------|
+| large-v3 | 0.55–0.7 s  | the best                         |
+| medium   | 0.3–0.4 s   | good; plainer, sometimes looser  |
 
 * Recording a device with several channels
 
