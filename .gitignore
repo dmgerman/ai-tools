@@ -7,3 +7,10 @@ __pycache__/
 # The venv is rebuilt by requirements.sh; it also writes its own .gitignore
 .venv/
 default.profraw
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
