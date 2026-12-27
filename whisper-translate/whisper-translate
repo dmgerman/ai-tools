@@ -53,6 +53,22 @@ server (-s) is left as it is.  The model is a name, for
 MODELS/ggml-NAME.bin, or a path.
 
 Stop with Ctrl-C; the phrase being said is still translated and saved.
+
+Interactive, with the keyboard a terminal, single keys too: space or p
+pauses, the phrase being said translated up to there, and resumes; the
+microphone is still read while paused, its sound thrown away, and saved
+as silence with --save-audio, so the times stay the recording's.  Not
+with --input, which can't be paused.  q quits as Ctrl-C does, Q at once,
+dropping the phrase being said; both ask first.  + and - raise and
+lower --ratio by 0.5, ] and [ lower and raise --sensitivity by 3 dB,
+for a noisy place; with --vtt the change is noted in the file.  d shows
+them; v shows whether a voice is heard, and what to do about it;
+? prints the keys.
+
+Speech is sound --ratio times louder than the background, and loud
+enough for --sensitivity: at 0 dB all sound is, at -12 dB only sound
+12 dB above the quietest background is.  With -v, the levels are shown
+each second, to choose them.
 """
 
 import argparse
@@ -64,6 +80,7 @@ import math
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -71,8 +88,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 import unicodedata
 import urllib.error
 import urllib.request
@@ -130,7 +149,16 @@ def parse_args():
                         help="longest phrase, in seconds, before it is cut anyway "
                              "(default %(default)s)")
     parser.add_argument("--ratio", type=float, default=3.0,
-                        help="how much louder than the background speech is (default %(default)s)")
+                        help="how much louder than the background speech is; + and - change "
+                             "it as it runs (default %(default)s)")
+    parser.add_argument("--sensitivity", type=float, default=0.0, metavar="DB",
+                        help="0 or less: at -N, speech must be N dB above the quietest "
+                             "background, however quiet the background is; for noise that "
+                             "comes and goes.  ] and [ change it by 3 dB as it runs "
+                             "(default %(default)s, all sound)")
+    parser.add_argument("--min-level", type=float, default=None,
+                        help="--sensitivity as the least level of speech, as -v shows "
+                             "levels, rather than in dB")
     parser.add_argument("--both", action="store_true",
                         help="also show what was said in its language; English speech in "
                              "Japanese, see --ja-engine")
@@ -163,6 +191,12 @@ def parse_args():
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="show levels, cuts and timings on stderr")
     args = parser.parse_args()
+    if args.sensitivity > 0:
+        parser.error("--sensitivity is 0 or less: it can only make speech harder to hear")
+    if args.min_level is not None:
+        if args.sensitivity:
+            parser.error("give either --sensitivity or --min-level")
+        args.sensitivity = level_sensitivity(args.min_level)
     if args.model and args.server:
         parser.error("-m starts a server of its own: give either -m or -s")
     if not args.model:
@@ -219,6 +253,10 @@ def record_command(args):
 
 # Set by the first Ctrl-C: stop recording, translate the last phrase, save
 stop_requested = threading.Event()
+# Set by Q: stop, without the phrase being said or the translations under way
+quit_now = threading.Event()
+# Set by space while paused
+paused = threading.Event()
 
 
 def request_stop(_signal, _frame):
@@ -252,6 +290,13 @@ def frames(args):
             yield data
     finally:
         proc.terminate()
+        # Read to its end: a recorder still writing as it stops would find
+        # the pipe closed, which ffmpeg reports as a string of errors
+        deadline = time.monotonic() + 2
+        end = proc.stdout.fileno()
+        while time.monotonic() < deadline:
+            if select.select([end], [], [], 0.1)[0] and not os.read(end, 65536):
+                break
         # A recorder blocked writing to a pipe nobody reads would never exit
         proc.stdout.close()
         try:
@@ -267,19 +312,45 @@ def level(frame):
     return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
+# The quietest the background is taken to be, and what --sensitivity is from
+QUIETEST = 30.0
+
+
+def sensitivity_level(sensitivity):
+    """The least level of speech at SENSITIVITY, in dB; 0 for none."""
+    return QUIETEST * 10 ** (-sensitivity / 20) if sensitivity < 0 else 0.0
+
+
+def level_sensitivity(least):
+    """The sensitivity, in dB, at which LEAST is the least level of speech."""
+    return round(-20 * math.log10(least / QUIETEST), 1) if least > QUIETEST else 0.0
+
+
 class Segmenter:
     """Cuts the frames into phrases at the pauses after speech.
 
     Speech is a frame some times louder than the background noise, which
-    is the quietest tenth of the last ten seconds.  A phrase ends after
+    is the quietest tenth of the last ten seconds, and at least the level
+    the sensitivity asks.  A phrase ends after
     `pause` seconds of silence following speech; a little of the audio
     before speech starts is kept, so the first word isn't clipped."""
 
     def __init__(self, args):
         self.pause_frames = round(args.pause / FRAME_SECONDS)
         self.max_frames = round(args.max_phrase / FRAME_SECONDS)
+        # Changed by the + and - keys
         self.ratio = args.ratio
+        self.sensitivity = args.sensitivity
         self.verbose = args.verbose
+        # Set by the v key: the meter says whether a voice is heard
+        self.show_voice = False
+        # The last frame of speech, for it
+        self.last_voice = -100
+        # Prints a line for -v; `Display.message', so as not to break the
+        # phrase being said
+        self.log = lambda text: print(text, file=sys.stderr, flush=True)
+        # The loudest frame of the last second, for -v
+        self.peak = 0.0
         self.levels = []
         self.preroll = []
         self.phrase = []
@@ -299,7 +370,7 @@ class Segmenter:
     def noise(self):
         if len(self.levels) < 10:
             return None
-        return max(30.0, sorted(self.levels)[len(self.levels) // 10])
+        return max(QUIETEST, sorted(self.levels)[len(self.levels) // 10])
 
     def add(self, frame):
         """Add a frame; return a finished phrase, see `cut', or None."""
@@ -308,7 +379,9 @@ class Segmenter:
         noise = self.noise()
         self.levels = (self.levels + [value])[-330:]
         self.loudness = value / noise if noise else 0.0
-        loud = noise is not None and value > self.ratio * noise
+        loud = noise is not None and value > self.threshold(noise)
+        if self.verbose:
+            self.show_levels(value, noise)
         self.loud = self.loud + 1 if loud else 0
         # Speech once it has been loud for 60 ms: a click is not speech
         speaking = self.loud >= 2
@@ -325,12 +398,39 @@ class Segmenter:
         if speaking:
             self.speech += 1
             self.quiet = 0
-            self.speech_end = self.position
+            self.speech_end = self.last_voice = self.position
         else:
             self.quiet += 1
         if self.quiet >= self.pause_frames or len(self.phrase) >= self.max_frames:
             return self.cut()
         return None
+
+    def threshold(self, noise):
+        """The level speech is above, with the background at NOISE."""
+        return max(self.ratio * noise, sensitivity_level(self.sensitivity))
+
+    def show_levels(self, value, noise):
+        """Each second, show the background and the loudest frame on stderr."""
+        self.peak = max(self.peak, value)
+        if noise is None or self.position % round(1 / FRAME_SECONDS):
+            return
+        self.log(f"[background {noise:.0f}, loudest {self.peak:.0f} "
+                 f"({self.peak / noise:.1f}x); speech above "
+                 f"{self.threshold(noise):.0f} "
+                 f"(--ratio {self.ratio:g}, --sensitivity {self.sensitivity:g} dB)]")
+        self.peak = 0.0
+
+    def skip(self):
+        """Count a frame thrown away while paused; return the phrase being
+        said, cut, as `cut' does, the first time, else None.
+
+        The frame is counted, so that times stay the recording's; the
+        audio before speech is dropped, so that none of the paused sound
+        starts the next phrase."""
+        self.position += 1
+        self.preroll = []
+        self.loud = 0
+        return self.cut() if self.phrase else None
 
     def cut(self):
         """End the phrase being said; return it, or None if it holds no speech.
@@ -341,8 +441,8 @@ class Segmenter:
         phrase, speech = self.phrase, self.speech
         self.phrase, self.speech, self.quiet = [], 0, 0
         if self.verbose:
-            print(f"[cut {len(phrase) * FRAME_SECONDS:.1f}s, "
-                  f"{speech * FRAME_SECONDS:.1f}s speech]", file=sys.stderr)
+            self.log(f"[cut {len(phrase) * FRAME_SECONDS:.1f}s, "
+                     f"{speech * FRAME_SECONDS:.1f}s speech]")
         # Less than a quarter second of speech: a cough or a click
         if speech * FRAME_SECONDS < 0.25:
             return None
@@ -356,7 +456,16 @@ class Segmenter:
         return (self.count, b"".join(self.phrase))
 
     def meter(self):
-        """A bar as high as the sound is loud, while a phrase is said; else None."""
+        """A bar as high as the sound is loud, while a phrase is said; else None.
+
+        With `show_voice', whether a voice is heard, always, and what to do."""
+        if self.show_voice:
+            if self.noise() is None:
+                return None
+            # Held half a second, so that it can be read
+            if self.position - self.last_voice < 17:
+                return "[● voice: not you? press ]]"
+            return "[○ silence: talking? press [ or get closer]"
         if not self.phrase:
             return None
         bars = "▁▂▃▄▅▆▇█"
@@ -428,7 +537,8 @@ def settings_note(args):
              f"Language: {args.language}" + (f"; Japanese for English speech: {args.ja_engine}"
                                               if args.both else ""),
              f"Phrases: end after {args.pause} s of silence, at most {args.max_phrase} s, "
-             f"speech {args.ratio} times the background",
+             f"speech {args.ratio} times the background"
+             + (f", sensitivity {args.sensitivity:g} dB" if args.sensitivity else ""),
              f"Input: {device}"]
     # A NOTE can't hold "-->", nor a blank line, which ends it
     text = "\n".join(line.replace("-->", "->") for line in lines if line.strip())
@@ -473,6 +583,7 @@ class Display:
         self.rows = 0            # rows the provisional text takes
         self.provisional = None  # (NUMBER, TEXT)
         self.mark = None         # the level bar while a phrase is said
+        self.note = None         # a line such as [paused -- space to resume]
         self.done = 0            # the last phrase with its final translation
 
     def _clear(self):
@@ -482,8 +593,8 @@ class Display:
             self.rows = 0
 
     def _draw(self):
-        text = " ".join(part for part in (self.provisional and self.provisional[1], self.mark)
-                        if part)
+        text = " ".join(part for part in (self.provisional and self.provisional[1], self.mark,
+                                          self.note) if part)
         if text:
             columns = shutil.get_terminal_size().columns
             sys.stdout.write(f"\033[2m{text}\033[0m")
@@ -508,6 +619,29 @@ class Display:
                 self._clear()
                 self.mark = mark
                 self._draw()
+
+    def notice(self, note):
+        """Show NOTE after the phrase being said; None for none."""
+        with self.lock:
+            if not self.closed and note != self.note:
+                self._clear()
+                self.note = note
+                self._draw()
+
+    def notice_if(self, expected, note):
+        """As `notice', only if EXPECTED is still shown."""
+        with self.lock:
+            if self.note == expected:
+                self._clear()
+                self.note = note
+                self._draw()
+
+    def setting(self, text, seconds):
+        """Note in the WebVTT file that TEXT holds from SECONDS on."""
+        with self.lock:
+            if self.vtt and not self.closed:
+                self.output.write(f"NOTE {text} from {vtt_time(seconds)}\n\n")
+                self.output.flush()
 
     def show_provisional(self, number, text):
         """Show TEXT as the translation so far of the phrase NUMBER."""
@@ -558,13 +692,179 @@ class Display:
             print(f"Saved {self.saved} translation{'' if self.saved == 1 else 's'} "
                   f"to {self.path}", file=sys.stderr, flush=True)
 
+    def message(self, text):
+        """Print TEXT on stderr, above the phrase being said: not saved."""
+        with self.lock:
+            if self.closed:
+                return
+            self._clear()
+            sys.stdout.flush()
+            print(text, file=sys.stderr, flush=True)
+            self._draw()
+
     def stopping(self):
         """Say that the last phrase is being finished, below the phrase being said."""
         with self.lock:
             self._clear()
             self.mark = None
+            self.note = None
             print("Stopping: translating the last phrase...", file=sys.stderr, flush=True)
             self._draw()
+
+
+class Keys:
+    """Single keys from the terminal: space or p pauses and resumes, unless
+    not CAN_PAUSE; q quits as Ctrl-C does, Q at once; q and Q ask first;
+    + and - raise and lower the ratio of SEGMENTER, ] and [ lower and raise
+    its sensitivity; d shows them; v shows whether a voice is heard;
+    ? prints the keys that matter, and what to do when others are picked up.
+
+    The terminal is put in cbreak mode, so a key comes without Enter and
+    isn't echoed, and Ctrl-C still sends SIGINT; `close' puts it back."""
+
+    PAUSED = "[pause -- space to resume]"
+    QUESTIONS = {"q": "[quit? y/n]",
+                 "Q": "[quit now, without the phrase being said? y/n]"}
+    RATIO_STEP = 0.5
+    # Less than this, the background itself would be speech
+    RATIO_LEAST = 1.5
+    SENSITIVITY_STEP = 3.0
+    # Lower than this, not even shouting close to the microphone is speech
+    SENSITIVITY_LEAST = -60.0
+
+    def __init__(self, display, can_pause, segmenter):
+        self.display = display
+        self.can_pause = can_pause
+        self.segmenter = segmenter
+        # The (RATIO, SENSITIVITY) last noted in the file, and the changes so far
+        self.noted = (segmenter.ratio, segmenter.sensitivity)
+        self.changes = 0
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        # The shell may reset the terminal after Ctrl-Z and fg
+        signal.signal(signal.SIGCONT, lambda _signal, _frame: tty.setcbreak(self.fd))
+        self.asking = None
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        while not self.closed.is_set():
+            # A timeout, so that `close' doesn't leave a key to be read
+            ready, _, _ = select.select([self.fd], [], [], 0.1)
+            if ready and not self.closed.is_set():
+                self._key(os.read(self.fd, 1).decode(errors="replace"))
+
+    def _key(self, key):
+        if self.asking:
+            question, self.asking = self.asking, None
+            if key in "yY":
+                if question == "Q":
+                    quit_now.set()
+                stop_requested.set()
+            else:
+                self.display.notice(self.PAUSED if paused.is_set() else None)
+        elif key in self.QUESTIONS:
+            self.asking = key
+            self.display.notice(self.QUESTIONS[key])
+        elif key in "+=-_[]":
+            self._change(key)
+        elif key == "d":
+            self._show_settings()
+        elif key == "v":
+            self.segmenter.show_voice = not self.segmenter.show_voice
+        elif key == "?":
+            self.display.message(self.help())
+        elif key in " p" and self.can_pause:
+            if paused.is_set():
+                paused.clear()
+                self.display.notice(None)
+            else:
+                paused.set()
+                self.display.notice(self.PAUSED)
+
+    def _change(self, key):
+        """Change the ratio (+, -) or the sensitivity (], [); show both for two
+        seconds, then note them in the file, once the keys stop: one note
+        for a run of presses."""
+        segmenter = self.segmenter
+        before = segmenter.sensitivity
+        if key in "+=":
+            segmenter.ratio += self.RATIO_STEP
+        elif key in "-_":
+            segmenter.ratio = max(self.RATIO_LEAST, segmenter.ratio - self.RATIO_STEP)
+        elif key == "]":
+            segmenter.sensitivity = max(self.SENSITIVITY_LEAST,
+                                        segmenter.sensitivity - self.SENSITIVITY_STEP)
+        else:
+            # From a --min-level, it comes back to 0 dB, not past it
+            segmenter.sensitivity = min(0.0, segmenter.sensitivity + self.SENSITIVITY_STEP)
+        settings = (segmenter.ratio, segmenter.sensitivity)
+        seconds = segmenter.position * FRAME_SECONDS
+        if key in "+=-_":
+            note = f"[ratio {settings[0]:g}{self._needs()}]"
+        elif settings[1] == before:
+            note = (f"[already the {'most' if key == '[' else 'least'} sensitive "
+                    f"({settings[1]:g} dB)]")
+        else:
+            note = (f"[{'less' if key == ']' else 'more'} sensitive "
+                    f"({settings[1]:g} dB)]")
+        self.display.notice(note)
+        self.changes += 1
+        change = self.changes
+
+        def settle():
+            if change != self.changes:
+                return
+            self.display.notice_if(note, self.PAUSED if paused.is_set() else None)
+            if settings != self.noted:
+                self.noted = settings
+                ratio, sensitivity = settings
+                self.display.setting(f"speech {ratio:g} times the background, "
+                                     f"sensitivity {sensitivity:g} dB", seconds)
+                if segmenter.verbose:
+                    segmenter.log(f"[--ratio {ratio:g}, --sensitivity {sensitivity:g} dB]")
+
+        timer = threading.Timer(2.0, settle)
+        timer.daemon = True
+        timer.start()
+
+    def help(self):
+        pause = "  space   pause; again to resume\n" if self.can_pause else ""
+        return ("Keys:\n" + pause +
+                "  v       show whether a voice is heard\n"
+                "  ] [     pick up less, or more\n"
+                "  q Q     quit, or quit now\n"
+                "Picking up other people or noise?  Press v and stay quiet: while it\n"
+                "says voice, press ].  Then talk: if it says silence, press [, or get\n"
+                "closer to the microphone.")
+
+    def _needs(self):
+        """": needs N", the volume speech needs now; "" before it is known."""
+        noise = self.segmenter.noise()
+        return f": needs {self.segmenter.threshold(noise):.0f}" if noise else ""
+
+    def _show_settings(self):
+        """Show the settings for five seconds."""
+        segmenter = self.segmenter
+        self._flash(f"[sensitivity {segmenter.sensitivity:g} dB, ratio {segmenter.ratio:g}"
+                    f"{self._needs()}]", 5.0)
+
+    def _flash(self, note, seconds):
+        """Show NOTE for SECONDS, unless something else is shown by then."""
+        self.display.notice(note)
+        timer = threading.Timer(
+            seconds,
+            lambda: self.display.notice_if(note, self.PAUSED if paused.is_set() else None))
+        timer.daemon = True
+        timer.start()
+
+    def close(self):
+        self.closed.set()
+        self.thread.join()
+        signal.signal(signal.SIGCONT, signal.SIG_DFL)
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
 
 
 # Transcribing
@@ -799,12 +1099,12 @@ def translator(args, server, display, phrases, japanese=None):
         try:
             english, said = phrase_lines(args, server, japanese, audio)
         except (urllib.error.URLError, OSError, ValueError) as err:
-            print(f"[server error: {err}]", file=sys.stderr, flush=True)
+            display.message(f"[server error: {err}]")
             english, said = None, None
         finally:
             server.queued(-1)
         if args.verbose:
-            print(f"[{time.monotonic() - started:.1f}s]", file=sys.stderr)
+            display.message(f"[{time.monotonic() - started:.1f}s]")
         display.final(number, english, said, (start, end))
 
 
@@ -960,10 +1260,25 @@ def run(args):
         phrases.put(phrase)
 
     segmenter = Segmenter(args)
+    segmenter.log = display.message
     last_live = 0.0
-    print("Listening; Ctrl-C to stop.", file=sys.stderr, flush=True)
+    keys = (Keys(display, not args.input, segmenter)
+            if args.interactive and sys.stdin.isatty() else None)
+    print("Listening; Ctrl-C to stop." if not keys
+          else "Listening; ? for the keys, q to quit.",
+          file=sys.stderr, flush=True)
     try:
         for index, frame in enumerate(frames(args)):
+            if paused.is_set():
+                # Translated up to here; the rest thrown away
+                if recording:
+                    recording[1].writeframes(bytes(len(frame)))
+                if index % 3 == 0:
+                    display.activity(None)
+                phrase = segmenter.skip()
+                if phrase:
+                    send(phrase)
+                continue
             if recording:
                 # Its header is rewritten each time, so the file is always whole
                 recording[1].writeframes(frame)
@@ -982,13 +1297,15 @@ def run(args):
                     except queue.Empty:
                         pass
                     live.put_nowait(so_far)
-        if stop_requested.is_set():
+        if stop_requested.is_set() and not quit_now.is_set():
             display.stopping()
     except KeyboardInterrupt:
         pass
     finally:
+        if keys:
+            keys.close()
         # The phrase being said when it stopped
-        last = segmenter.cut()
+        last = None if quit_now.is_set() else segmenter.cut()
         if last:
             send(last)
         phrases.put(None)
@@ -1000,7 +1317,8 @@ def run(args):
             live.put(None)
         try:
             for worker in workers:
-                worker.join()
+                if not quit_now.is_set():
+                    worker.join()
         except KeyboardInterrupt:
             pass
         display.close()

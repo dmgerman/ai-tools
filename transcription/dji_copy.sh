@@ -270,7 +270,7 @@ fi
 
 # Transcribe any .WAV files missing a .md counterpart
 STAGE="transcribe"
-TRANSCRIBE="$HOME/git.dmg/transcription_scripts/transcribe.py"
+TRANSCRIBE="$HOME/git.dmg/ai-tools/transcription/transcribe.py"
 
 # Language is auto-detected per file: recordings may be English, Spanish or
 # Japanese. Detection costs a few seconds and is unreliable on silence, but the

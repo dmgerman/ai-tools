@@ -61,6 +61,64 @@ whisper-translate --interactive=no         # only the final text, plain
 Stop with Ctrl-C: the phrase being said is still translated and saved.
 A second Ctrl-C stops at once.
 
+Interactive, single keys work too, without Enter:
+
+| Key           | What it does                                                    |
+|---------------+-----------------------------------------------------------------|
+| space, =p=    | pause, showing =[pause -- space to resume]=; again to resume    |
+| =v=           | show whether a voice is heard: =[● voice: not you? press ]]=     |
+| =]=, =[=      | pick up less, or more (=--sensitivity= down or up by 3 dB)      |
+| =q=           | quit as Ctrl-C does, after =y= to =[quit? y/n]=                 |
+| =Q=           | quit at once, without the phrase being said, after =y=          |
+| =?=           | print the keys above, and what to do when others are picked up |
+| =+=, =-=      | raise or lower =--ratio= by 0.5, for fine tuning                |
+| =d=           | show the sensitivity, the ratio and the volume needed           |
+
+Pausing translates the phrase being said up to there.  The microphone
+is still read while paused and its sound thrown away; with
+=--save-audio= it is saved as silence, so the WAV and the subtitles keep
+the recording's times.  =--input= can't be paused; the other keys still work.
+
+** In a noisy place
+
+Speech is sound =--ratio= times louder than the background, and loud
+enough for =--sensitivity=.  There may be several voices, so it is
+loudness, not voice detection: other people talking are voices too.
+
+- *Ratio* (=+=, =-=): how many times louder than the recent background.
+  Relative, so it means the same with any microphone.
+- *Sensitivity* (=]=, =[=): in dB, 0 or less.  At 0 dB (the default) any
+  sound loud enough for the ratio is speech.  At −12 dB, sound must also
+  be 12 dB above the quietest background the script assumes; each =]=
+  takes 3 dB more, so only louder, closer voices count.  It acts like
+  turning the microphone down, without touching the microphone: the
+  audio saved and sent to whisper is unchanged.
+
+To choose:
+
+1. Press =v= and stay quiet.  While it says =● voice=, something else
+   is being picked up: press =]= until it says =○ silence=.  Then talk:
+   it should say =● voice=; if it doesn't, press =[=, or get closer to
+   the microphone.  (=-v= on the command line logs the levels each
+   second, for debugging.)
+2. Steady noise (fan, engine, air conditioning) high enough that you
+   aren't 3 times louder: lower the ratio with =-=.
+3. Noise that comes and goes (people talking, clatter) keeps the
+   background low, so it is taken for speech and phrases run on: make
+   it less sensitive with =]= until the noise stops counting, or raise
+   the ratio with =+=.
+4. Better than either: the microphone close to the voice.  Half the
+   distance makes the voice 6 dB louder, and the room no louder.
+
+The right sensitivity depends on the microphone, its input volume and
+the distance to it; with =-d= and several channels, they are summed and
+louder, so they need less sensitivity.  =--min-level= gives it as the
+level =-v= shows instead of dB: 30 is 0 dB, 120 is −12, 950 is −30.
+
+=]= and =[= say what they did: =[less sensitive (-6 dB)]=.  With =--vtt=, a change
+is noted in the file, from when it was made, once the keys have been
+left alone for two seconds.
+
 * Output
 
 ** On the screen
@@ -111,7 +169,9 @@ run another path with =-o=.
 | =--interactive=        | =yes=                   | =no=: only the final text, plain                        |
 | =-p=, =--pause=        | 0.7                     | seconds of silence that end a phrase                    |
 | =--max-phrase=         | 20                      | longest phrase, in seconds                              |
-| =--ratio=              | 3                       | how much louder than the background speech is           |
+| =--ratio=              | 3                       | how much louder than the background speech is; =+=, =-= |
+| =--sensitivity=        | 0                       | dB, 0 or less: lower hears only louder sound; =]=, =[=  |
+| =--min-level=          |                         | the sensitivity as a level, as =-v= shows it            |
 | =--live-interval=      | 0                       | seconds between live updates; 0 is as fast as possible  |
 | =-s=, =--server=       | =http://127.0.0.1:8080= | the whisper.cpp server                                  |
 | =-m=, =--model=        |                         | a model, by name or path, on a server of its own        |
@@ -208,7 +268,8 @@ audio, =-c 3= only the microphone.
 * How it works
 
 - *Phrases.*  Speech is a 30 ms frame some times louder (=--ratio=) than
-  the background noise, the quietest tenth of the last ten seconds.  A
+  the background noise, the quietest tenth of the last ten seconds, and
+  loud enough for =--sensitivity=.  A
   phrase ends after =--pause= seconds of silence; 0.3 s of audio before
   the speech is kept, so its first word isn't clipped.  Coughs and clicks
   (under 0.25 s of speech) are dropped.
